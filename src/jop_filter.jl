@@ -318,7 +318,7 @@ function JopFilterNd1dTD_df′!(m::AbstractVector{T}, d::AbstractArray{T}; v, kw
 
     @threads for k = 1:ntr
         tid = Threads.threadid()
-        for i = 1:n
+        @inbounds for i = 1:n
             di = _d[i, k]
             for j = 1:L
                 idx = i + ic - j

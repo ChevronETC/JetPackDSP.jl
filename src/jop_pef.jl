@@ -88,7 +88,7 @@ function JopStreamingPEF1D_f!(d::AbstractArray{T}, m::AbstractArray{T}; kwargs..
     d[1:1, ntuple(_->Colon(), trailing_dims)...] .= m[1:1, ntuple(_->Colon(), trailing_dims)...] # first sample is always copied
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
         
@@ -97,7 +97,7 @@ function JopStreamingPEF1D_f!(d::AbstractArray{T}, m::AbstractArray{T}; kwargs..
         fill!(@view(f[:, tid]), zero(T))
         xTx = zero(T)
 
-        @fastmath for i = 2:nt
+        @inbounds @fastmath for i = 2:nt
             # Update PEF coefficients from x
             xv = @view xpad[i:n+i-1, tid]
             fv = @view f[:, tid]
@@ -137,7 +137,7 @@ function JopStreamingPEF1D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
     δd[1:1, ntuple(_->Colon(), trailing_dims)...] .= δm[1:1, ntuple(_->Colon(), trailing_dims)...] # first sample is always copied
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -148,7 +148,7 @@ function JopStreamingPEF1D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
         fill!(@view(δf[:, tid]), zero(T))
         xTx = zero(T)
 
-        @fastmath for i = 2:nt
+        @inbounds @fastmath for i = 2:nt
             xv  = @view xpad[i:n+i-1, tid]     # window of mₒ (= x in f!)
             δmv = @view δxpad[i:n+i-1, tid]    # window of δm
             fv  = @view f[:, tid]               # f_{i-1}
@@ -201,7 +201,7 @@ function JopStreamingPEF1D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     δm[1:1, ntuple(_->Colon(), trailing_dims)...] .= δd[1:1, ntuple(_->Colon(), trailing_dims)...] # first sample is always copied
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -210,7 +210,7 @@ function JopStreamingPEF1D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
         # Pass 1: reconstruct filter history + α_i, c_i from mₒ (same as f! with x=mₒ)
         fill!(@view(f[:, :, tid]), zero(T))
         xTx = zero(T)
-        @fastmath for i = 2:nt
+        @inbounds @fastmath for i = 2:nt
             xv  = @view xpad[i:n+i-1, tid]
             fp  = @view f[:, i-1, tid]
             fn  = @view f[:, i,   tid]
@@ -228,7 +228,7 @@ function JopStreamingPEF1D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
         mpad[n+1, tid] = δd[1, idx...]  # adjoint of: δd[1] = δm[1]
         fill!(@view(g[:, tid]), zero(T))
 
-        for i = nt:-1:2
+        @inbounds for i = nt:-1:2
             xv  = @view xpad[i:n+i-1, tid]
             fp  = @view f[:, i-1, tid]
             fi  = @view f[:, i,   tid]
@@ -289,7 +289,7 @@ function JopStreamingPEF1DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
     δd[1:1, ntuple(_->Colon(), trailing_dims)...] .= δm[1:1, ntuple(_->Colon(), trailing_dims)...] # first sample is always copied
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -299,7 +299,7 @@ function JopStreamingPEF1DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
         fill!(@view(f[:, tid]), zero(T))
         xTx = zero(T)
 
-        @fastmath for i = 2:nt
+        @inbounds @fastmath for i = 2:nt
             # Update PEF coefficients from v
             xv  = @view xpad[i:n+i-1, tid]
             δmv = @view δxpad[i:n+i-1, tid]
@@ -339,7 +339,7 @@ function JopStreamingPEF1DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
     δm[1:1, ntuple(_->Colon(), trailing_dims)...] .= δd[1:1, ntuple(_->Colon(), trailing_dims)...] # first sample is always copied
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -351,7 +351,7 @@ function JopStreamingPEF1DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
         fill!(@view(f[:, tid]), zero(T))
         xTx = zero(T)
 
-        @fastmath for i = 2:nt
+        @inbounds @fastmath for i = 2:nt
             # Update PEF coefficients from v
             xv = @view xpad[i:n+i-1, tid]
             fv = @view f[:, tid]
@@ -474,7 +474,7 @@ function JopStreamingPEF2D_f!(d::AbstractArray{T}, m::AbstractArray{T}; kwargs..
     hn = div(n1, 2)  # half-width (active tap offset)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
         
@@ -484,7 +484,7 @@ function JopStreamingPEF2D_f!(d::AbstractArray{T}, m::AbstractArray{T}; kwargs..
 
         fbv = @view fbar[:, :, tid]
 
-        for i2 = 1:nx
+        @inbounds for i2 = 1:nx
             fill!(@view(f1[:, :, tid]), zero(T))
             for i1 = 1:nt
                 # Update PEF coefficients from x
@@ -540,7 +540,7 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
     δfbar = zeros(T, n1, n2, Threads.maxthreadid())
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -554,7 +554,7 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
         δfbv = @view δfbar[:, :, tid]
         hn = div(n1, 2)
 
-        for i2 = 1:nx
+        @inbounds for i2 = 1:nx
             fill!(@view(f1[:, :,  tid]), zero(T))
             fill!(@view(δf1[:, :, tid]), zero(T))
             for i1 = 1:nt
@@ -633,7 +633,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     fill!(δm, zero(T))
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -645,7 +645,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
         hn = div(n1, 2)
 
         # Pass 1: reconstruct full filter history + α, c from mₒ
-        for i2 = 1:nx
+        @inbounds for i2 = 1:nx
             fill!(@view(f1[:, :, :, i2, tid]), zero(T))
             fpv = @view fprev[:, :, tid]
             fill!(fpv, zero(T))  # fprev = 0 (cold start)
@@ -674,7 +674,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
         fill!(@view(mpad[:, :, tid]), zero(T))
         fill!(@view(g2[:, :, :, tid]), zero(T))
 
-        for i2 = nx:-1:1
+        @inbounds for i2 = nx:-1:1
             fill!(@view(g1[:, :, tid]), zero(T))
             for i1 = nt:-1:1
                 xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
@@ -756,7 +756,7 @@ function JopStreamingPEF2DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
     hn = div(n1, 2)  # half-width (active tap offset)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -767,7 +767,7 @@ function JopStreamingPEF2DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
 
         fbv = @view fbar[:, :, tid]
 
-        for i2 = 1:nx
+        @inbounds for i2 = 1:nx
             fill!(@view(f1[:, :, tid]), zero(T))
             for i1 = 1:nt
                 # Update PEF coefficients from v
@@ -824,7 +824,7 @@ function JopStreamingPEF2DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
     fill!(δm, zero(T))
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         tid = Threads.threadid()
 
@@ -835,7 +835,7 @@ function JopStreamingPEF2DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
 
         fbv = @view fbar[:, :, tid]
 
-        for i2 = 1:nx
+        @inbounds for i2 = 1:nx
             fill!(@view(f1[:, :, tid]), zero(T))
             for i1 = 1:nt
                 # Update PEF coefficients from v
