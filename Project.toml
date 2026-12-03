@@ -12,7 +12,7 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 DSP = "0.6, 0.7, 0.8"
 FFTW = "1"
 Jets = "1"
-julia = "1"
+julia = "1.12"
 
 [extras]
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
