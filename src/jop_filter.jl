@@ -104,7 +104,7 @@ function JopFilter(v::AbstractArray{T}; domain::String="frequency", flen = size(
     flen = min(flen, n)
     dom = JetSpace(T, flen)
     rng = JetSpace(T, size(v)...)
-    
+
     v = reshape(v, n, :)
 
     if domain == "frequency"
@@ -174,7 +174,7 @@ function JopFilterReal_df!(d::AbstractArray{T}, m::AbstractArray{T}; filter, kwa
     _m = reshape(m, n, :)
 
     m_fft = rfft(_m, 1)
-    @inbounds @threads for k = 1:size(_d, 2)
+    @threads for k = 1:size(_d, 2)
         @inbounds begin
             _d[:,k] .= irfft( m_fft[:,k] .* filter, n)
         end
@@ -188,7 +188,7 @@ function JopFilterReal_df′!(m::AbstractArray{T}, d::AbstractArray{T}; filter, 
     _m = reshape(m, n, :)
 
     d_fft = rfft(_d, 1)
-    @inbounds @threads for k = 1:size(_d, 2)
+    @threads for k = 1:size(_d, 2)
         @inbounds begin
             _m[:,k] = irfft(conj(filter) .* d_fft[:,k], n)
         end
@@ -203,7 +203,7 @@ function JopFilterRealTD_df!(d::AbstractArray{T}, m::AbstractArray{T}; filter, k
     L = length(filter)
     ic = div(L+1, 2)   # 1-based center tap of the filter (exact for odd L)
 
-    @inbounds @threads for k = 1:size(_d, 2)
+    @threads for k = 1:size(_d, 2)
         @inbounds for i = 1:n
             s = zero(T)
             for j = 1:L
@@ -225,7 +225,7 @@ function JopFilterRealTD_df′!(m::AbstractArray{T}, d::AbstractArray{T}; filter
     L = length(filter)
     ic = div(L+1, 2)   # 1-based center tap of the filter (exact for odd L)
 
-    @inbounds @threads for k = 1:size(_d, 2)
+    @threads for k = 1:size(_d, 2)
         @inbounds for p = 1:n
             s = zero(T)
             for j = 1:L
@@ -254,7 +254,7 @@ function JopFilterNd1d_df!(d::AbstractArray{T}, m::AbstractVector{T}; P, npad, v
     end 
     m_fft = rfft(tmp)
     m_fft_phase = m_fft .* phase
-    @inbounds @threads for k = 1:ntr
+    @threads for k = 1:ntr
         @inbounds begin
             _d[:,k] .= irfft( v_fft[:,k] .* m_fft_phase, n)
         end
@@ -292,7 +292,7 @@ function JopFilterNd1dTD_df!(d::AbstractArray{T}, m::AbstractVector{T}; v, kwarg
     L = length(m)
     ic = div(L+1, 2)   # 1-based center tap of the filter (exact for odd L)
 
-    @inbounds @threads for k = 1:size(_d, 2)
+    @threads for k = 1:size(_d, 2)
         @inbounds for i = 1:n
             s = zero(T)
             for j = 1:L
@@ -316,7 +316,7 @@ function JopFilterNd1dTD_df′!(m::AbstractVector{T}, d::AbstractArray{T}; v, kw
     nt = Threads.nthreads()
     m_local = zeros(T, L, nt+1)
 
-    @inbounds @threads for k = 1:ntr
+    @threads for k = 1:ntr
         tid = Threads.threadid()
         for i = 1:n
             di = _d[i, k]
