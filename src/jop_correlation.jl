@@ -90,12 +90,12 @@ function JopWindowedCorrelation1D_df!(d::AbstractArray{T}, m::AbstractArray{T}; 
     max_L = maximum(win_L)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         # Scratch buffers: allocated once per trailing element, reused across windows
         wx = Vector{T}(undef, max_L)
         wm = Vector{T}(undef, max_L)
-        for i in 1:nwin
+        @inbounds for i in 1:nwin
             lo_aug     = win_lo_aug[i]
             L          = win_L[i]
             weights_1d = win_weights[i]
@@ -185,12 +185,12 @@ function JopWindowedCorrelation1D_df′!(m::AbstractArray{T}, d::AbstractArray{T
     max_L = maximum(win_L)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx     = I.I
         # Scratch buffers: allocated once per trailing element, reused across windows
         wx      = Vector{T}(undef, max_L)
         m_local = Vector{T}(undef, max_L)
-        for i in 1:nwin
+        @inbounds for i in 1:nwin
             lo_aug     = win_lo_aug[i]
             L          = win_L[i]
             weights_1d = win_weights[i]
@@ -296,19 +296,19 @@ function JopSlidingCorrelation1D_df!(d::AbstractArray{T}, m::AbstractArray{T}; x
     trailing_inds = CartesianIndices(trailing_shape)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         # padded traces
         x_padded = zeros(T, nt + 2*npad)
         m_padded = zeros(T, nt + 2*npad)
-        @fastmath @simd for t in 1:nt
+        @inbounds @fastmath @simd for t in 1:nt
             x_padded[npad + t] = x[t, idx...]
             m_padded[npad + t] = m[t, idx...]
         end
         xiw     = Vector{T}(undef, fullwin)
         d_local = Vector{T}(undef, nlags)
         j = 0
-        for i in 1:skip:nt
+        @inbounds for i in 1:skip:nt
             j += 1
             # Build weighted x slice
             @fastmath @simd for t in 1:fullwin
@@ -357,17 +357,17 @@ function JopSlidingCorrelation1D_df′!(m::AbstractArray{T}, d::AbstractArray{T}
     trailing_inds = CartesianIndices(trailing_shape)
 
     # loop over trailing dims
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         # padded traces
         x_padded = zeros(T, nt + 2*npad)
         m_padded = zeros(T, nt + 2*npad)
-        @fastmath @simd for t in 1:nt
+        @inbounds @fastmath @simd for t in 1:nt
             x_padded[npad + t] = x[t, idx...]
         end
         xiw = Vector{T}(undef, fullwin)
         j = 0
-        for i in 1:skip:nt
+        @inbounds for i in 1:skip:nt
             j += 1
             # Build weighted x slice
             @fastmath @simd for t in 1:fullwin
@@ -383,7 +383,7 @@ function JopSlidingCorrelation1D_df′!(m::AbstractArray{T}, d::AbstractArray{T}
                 end
             end
         end
-        @fastmath @simd for t in 1:nt
+        @inbounds @fastmath @simd for t in 1:nt
             m[t, idx...] = m_padded[npad + t]
         end
     end

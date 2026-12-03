@@ -39,14 +39,14 @@ function JopFocusing1D_df!(d::AbstractArray{T}, m::AbstractArray{T}; weights::Ab
     # Precompute trace-independent quantities once
     abs_t_over_T = abs.(t) ./ T_half          # length-nt Vector
 
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         wgt = weights[1, idx...]
 
         # scaled time axis for this trace
         scale = alphaT * wgt
         s_energy = conserve_energy ? sqrt(1 + 2 * scale) : one(T)  # only needed if conserve_energy varies
-        for it in 1:nt
+        @inbounds for it in 1:nt
             t_new = t[it] * (1 + scale * abs_t_over_T[it])
             pos   = clamp(t_new + T_half + 1, T(1), T(nt))
             il    = clamp(floor(Int, pos), 1, nt)
@@ -74,12 +74,12 @@ function JopFocusing1D_df′!(m::AbstractArray{T}, d::AbstractArray{T}; weights:
     # Precompute trace-independent quantities once
     abs_t_over_T = abs.(t) ./ T_half          # length-nt Vector
 
-    @inbounds @threads for I in trailing_inds
+    @threads for I in trailing_inds
         idx = I.I
         wgt = weights[1, idx...]
 
         scale = alphaT * wgt
-        for it in 1:nt
+        @inbounds for it in 1:nt
             t_new = t[it] * (1 + scale * abs_t_over_T[it])
             pos   = clamp(t_new + T_half + 1, T(1), T(nt))
             il    = clamp(floor(Int, pos), 1, nt)
