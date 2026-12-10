@@ -122,6 +122,35 @@ end
     @test error < 1e-7
 end
 
+# the linear operator applied to the data its filter is estimated from must reproduce the non-linear operator
+@testset "PEF2D linear - matches non-linear operator, n1=$n1, n2=$n2, dims=$dims" for (n1, n2) in ((7,3), (6,4), (1,3), (5,1), (4,2), (1,1)), dims in ((21,6), (21,6,3))
+    Random.seed!(1234)
+    v = rand(dims...)
+    kw = (; n1=n1, n2=n2, λ1=0.3, λ2=0.2)
+    A = JopStreamingPEF2D(v; kw..., save_pef=true)
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw..., save_pef=true)
+
+    @test norm(A * v - N * v) / norm(N * v) < 1e-12
+    @test state(A).pef ≈ state(N).pef
+
+    m = rand(domain(A))
+    d = rand(range(A))
+    lhs, rhs = dot_product_test(A, m, d)
+    @test isapprox((lhs - rhs)/(lhs + rhs), 0.0, atol=1e-7)
+end
+
+@testset "PEF2D linear - non-contiguous input" begin
+    Random.seed!(1234)
+    vfull = rand(21, 20, 3)
+    v = @view vfull[:, 5:14, :]    # a frame of a larger gather, as used when applying the PEF per frame
+    A = JopStreamingPEF2D(v; n1=7, n2=3, λ1=0.3, λ2=0.2)
+    B = JopStreamingPEF2D(copy(v); n1=7, n2=3, λ1=0.3, λ2=0.2)
+
+    m = rand(domain(A))
+    @test A * m ≈ B * m
+    @test A' * m ≈ B' * m
+end
+
 @testset "PEF2D - dot product" begin
     Random.seed!(1234)
     nt, nx, ny = 21, 11, 3

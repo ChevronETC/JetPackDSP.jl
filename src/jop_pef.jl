@@ -729,66 +729,121 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     δm
 end
 
+"""
+    f1 = _pef2d_ln_slice!(Val(adjoint), y, u, v, n1, n2, λ12, λ22)
+
+Streaming 2D PEF with the filter estimated from the fixed 2D slice `v`, applied to the 2D slice `u`.
+For `adjoint = false` the result `y = A(v) * u`, and for `adjoint = true` the result `y = A(v)' * u`.
+Returns the final filter coefficients as a vector of length `n1*n2` (column-major `n1 × n2`).
+
+The kernel is written with flat, contiguous loops (no views, broadcasts or `dot` in the per-sample path) so that it vectorizes,
+and all scratch memory is allocated per call, so it is safe to call concurrently from multiple tasks.
+`y`, `u`, and `v` must be plain `Matrix`s of the same size.
+"""
+function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, n1::Int, n2::Int, λ12::T, λ22::T) where {T<:AbstractFloat,ADJ}
+    nt, nx = size(v)
+    hn = div(n1, 2)  # half-width (active tap offset)
+    λ  = λ12 + λ22
+    a, b = λ12 / λ, λ22 / λ
+    N  = n1 * n2
+
+    # padded copies, the filter window never reaches outside of them
+    ntpad, nxpad = 2*n1 + nt, n2 + nx
+    xp = zeros(T, ntpad, nxpad)
+    xp[n1+1:n1+nt, n2+1:end] .= v
+    up = zeros(T, ADJ ? 0 : ntpad, ADJ ? 0 : nxpad)  # u padded (forward)
+    ADJ || (up[n1+1:n1+nt, n2+1:end] .= u)
+    mp = zeros(T, ADJ ? ntpad : 0, ADJ ? nxpad : 0)  # result padded (adjoint)
+
+    f1 = zeros(T, N)       # filter at the previous sample along the trace
+    f2 = zeros(T, N, nt)   # filter at the same sample on the previous trace
+    fb = zeros(T, N)       # blended filter
+
+    @inbounds for i2 = 1:nx
+        fill!(f1, zero(T))
+        for i1 = 1:nt
+            r0  = n1 + i1 - hn - 1   # row offset of the filter window within a padded column
+            f2o = (i1 - 1) * N
+
+            # blended filter, x'f, and x'x
+            xTf = zero(T)
+            xTx = zero(T)
+            for c = 1:n2
+                off = (c - 1) * n1
+                xo  = (i2 + c - 1) * ntpad + r0
+                @simd for r = 1:n1
+                    fv = a * f1[off+r] + b * f2[f2o+off+r]
+                    fb[off+r] = fv
+                    xv = xp[xo+r]
+                    xTf += xv * fv
+                    xTx += xv * xv
+                end
+            end
+            xo = (i2 + n2 - 1) * ntpad + r0
+            @simd for r = hn+1:n1    # inactive coefficients of the last column are not part of x'x
+                xTx -= xp[xo+r]^2
+            end
+            α = (xp[n1+i1, n2+i2] + xTf) / (λ + xTx)
+
+            # update the filter, store it for the next trace, and apply it (or its adjoint)
+            acc = zero(T)
+            di  = ADJ ? u[i1, i2] : zero(T)
+            for c = 1:n2
+                off  = (c - 1) * n1
+                xo   = (i2 + c - 1) * ntpad + r0
+                rmax = c == n2 ? hn : n1  # inactive coefficients of the last column are zero
+                @simd for r = 1:rmax
+                    fv = fb[off+r] - α * xp[xo+r]
+                    f1[off+r] = fv
+                    f2[f2o+off+r] = fv
+                    if ADJ
+                        mp[xo+r] += fv * di
+                    else
+                        acc += up[xo+r] * fv
+                    end
+                end
+                if c == n2
+                    @simd for r = hn+1:n1
+                        f1[off+r] = zero(T)
+                        f2[f2o+off+r] = zero(T)
+                    end
+                end
+            end
+            if ADJ
+                mp[n1+i1, n2+i2] += di
+            else
+                y[i1, i2] = up[n1+i1, n2+i2] + acc
+            end
+        end
+    end
+    ADJ && (y .= @view mp[n1+1:n1+nt, n2+1:end])
+    f1
+end
+
 function JopStreamingPEF2DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwargs...) where {T<:AbstractFloat}
     v   = kwargs[:v]
-    nt  = size(v, 1)
-    nx  = size(v, 2)
     n1  = kwargs[:n1]
     n2  = kwargs[:n2]
-    λ12 = kwargs[:λ1]^2
-    λ22 = kwargs[:λ2]^2
-    λ   = λ12 + λ22
+    λ12 = T(kwargs[:λ1])^2
+    λ22 = T(kwargs[:λ2])^2
 
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
-
-    # Initialize filter coefficients to zero (leading coeff is always 1)
-    f1   = zeros(T, n1, n2, Threads.maxthreadid())
-    f2   = zeros(T, n1, n2, nt, Threads.maxthreadid()) # store filter from previous trace
-    fbar = zeros(T, n1, n2, Threads.maxthreadid())     # blended filter (thread-local)
-
-    # holders for padded arrays with filter length
-    ntpad = 2*n1 + nt
-    nxpad = n2 + nx
-    xpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-    δxpad = zeros(T, ntpad, nxpad, Threads.maxthreadid())
 
     hn = div(n1, 2)  # half-width (active tap offset)
 
     # loop over trailing dims
     @threads for I in trailing_inds
         idx = I.I
-        tid = Threads.threadid()
 
-        xpad[n1+1:n1+nt,  n2+1:end, tid] .= v[:,:,idx...]
-        δxpad[n1+1:n1+nt, n2+1:end, tid] .= δm[:,:,idx...]
+        vs = Matrix{T}(@view v[:,:,idx...])
+        us = Matrix{T}(@view δm[:,:,idx...])
+        ys = similar(us)
+        f1 = _pef2d_ln_slice!(Val(false), ys, us, vs, n1, n2, λ12, λ22)
+        δd[:,:,idx...] .= ys
 
-        fill!(@view(f2[:, :, :, tid]), zero(T))
-
-        fbv = @view fbar[:, :, tid]
-
-        @inbounds for i2 = 1:nx
-            fill!(@view(f1[:, :, tid]), zero(T))
-            for i1 = 1:nt
-                # Update PEF coefficients from v
-                xv  = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                δmv = @view δxpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                f1v = @view f1[:, :, tid]
-                f2v = @view f2[:, :, i1, tid]
-                @. fbv = (λ12 * f1v + λ22 * f2v) / λ
-                sv  = @view xv[hn+1:end, end]
-                xTx = dot(xv, xv) - dot(sv, sv)
-                xTf = dot(xv, fbv)
-                f1v .= fbv .- (xpad[n1+i1,n2+i2,tid] + xTf) / (λ + xTx) .* xv
-                f1v[hn+1:end, end] .= 0  # zero out inactive coeffs
-                @view(f2[:,:,i1,tid]) .= f1v  # store current filter for next trace
-
-                # Apply PEF to δm
-                δd[i1,i2,idx...] = δxpad[n1+i1,n2+i2,tid] + dot(δmv, f1v)
-            end
-        end
         if kwargs[:pef] !== nothing
-            @view(kwargs[:pef][end:-1:1,end:-1:1,idx...]) .= @view(f1[:,:,tid])
+            @view(kwargs[:pef][end:-1:1,end:-1:1,idx...]) .= reshape(f1, n1, n2)
             @view(kwargs[:pef][hn+1,1:1,idx...]) .= 1
         end
     end
@@ -797,67 +852,23 @@ end
 
 function JopStreamingPEF2DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; kwargs...) where {T<:AbstractFloat}
     v   = kwargs[:v]
-    nt  = size(v, 1)
-    nx  = size(v, 2)
     n1  = kwargs[:n1]
     n2  = kwargs[:n2]
-    λ12 = kwargs[:λ1]^2
-    λ22 = kwargs[:λ2]^2
-    λ   = λ12 + λ22
+    λ12 = T(kwargs[:λ1])^2
+    λ22 = T(kwargs[:λ2])^2
 
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
 
-    # Initialize filter coefficients to zero (leading coeff is always 1)
-    f1   = zeros(T, n1, n2, Threads.maxthreadid())
-    f2   = zeros(T, n1, n2, nt, Threads.maxthreadid()) # store filter from previous trace
-    fbar = zeros(T, n1, n2, Threads.maxthreadid())     # blended filter (thread-local)
-
-    # holders for padded arrays with filter length
-    ntpad = 2*n1 + nt
-    nxpad = n2 + nx
-    xpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-    mpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-
-    hn = div(n1, 2)  # half-width (active tap offset)
-
-    fill!(δm, zero(T))
-
     # loop over trailing dims
     @threads for I in trailing_inds
         idx = I.I
-        tid = Threads.threadid()
 
-        xpad[n1+1:n1+nt, n2+1:end, tid] .= v[:,:,idx...]
-
-        fill!(@view(mpad[:, :, tid]), zero(T))
-        fill!(@view(f2[:, :, :, tid]), zero(T))
-
-        fbv = @view fbar[:, :, tid]
-
-        @inbounds for i2 = 1:nx
-            fill!(@view(f1[:, :, tid]), zero(T))
-            for i1 = 1:nt
-                # Update PEF coefficients from v
-                xv  = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                f1v = @view f1[:, :, tid]
-                f2v = @view f2[:, :, i1, tid]
-                @. fbv = (λ12 * f1v + λ22 * f2v) / λ
-                sv  = @view xv[hn+1:end, end]
-                xTx = dot(xv, xv) - dot(sv, sv)
-                xTf = dot(xv, fbv)
-                f1v .= fbv .- (xpad[n1+i1,n2+i2,tid] + xTf) / (λ + xTx) .* xv
-                f1v[hn+1:end, end] .= 0  # zero out inactive coeffs
-                @view(f2[:,:,i1,tid]) .= f1v  # store current filter for next trace
-
-                # Adjoint of application: δd[i1,i2] = δm[i1,i2] + dot(δmv, f1v)
-                di = δd[i1, i2, idx...]
-                mpad[n1+i1, n2+i2, tid] += di
-                mpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid] .+= f1v .* di
-            end
-        end
-
-        δm[:, :, idx...] .= mpad[n1+1:n1+nt, n2+1:end, tid]
+        vs = Matrix{T}(@view v[:,:,idx...])
+        us = Matrix{T}(@view δd[:,:,idx...])
+        ys = similar(us)
+        _pef2d_ln_slice!(Val(true), ys, us, vs, n1, n2, λ12, λ22)
+        δm[:,:,idx...] .= ys
     end
     δm
 end
