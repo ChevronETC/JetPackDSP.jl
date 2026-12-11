@@ -730,7 +730,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
 end
 
 """
-    f1 = _pef2d_ln_slice!(Val(adjoint), y, u, v, n1, n2, λ12, λ22)
+    f1 = _pef2d_ln_slice!(adjoint, y, u, v, n1, n2, λ12, λ22)
 
 Streaming 2D PEF with the filter estimated from the fixed 2D slice `v`, applied to the 2D slice `u`.
 For `adjoint = false` the result `y = A(v) * u`, and for `adjoint = true` the result `y = A(v)' * u`.
