@@ -792,13 +792,20 @@ function _pef2d_ln_slice!(adjoint::Bool, y::Matrix{T}, u::Matrix{T}, v::Matrix{T
                 off  = (c - 1) * n1
                 xo   = (i2 + c - 1) * ntpad + r0
                 rmax = c == n2 ? hn : n1  # inactive coefficients of the last column are zero
-                @simd for r = 1:rmax
-                    fv = fb[off+r] - α * xp[xo+r]
-                    f1[off+r] = fv
-                    f2[f2o+off+r] = fv
-                    if adjoint
+                # the test of `adjoint` is outside of the loops: a branch inside a @simd loop makes the compiler vectorize it
+                # poorly (about 40% slower), and the two cases update different things
+                if adjoint
+                    @simd for r = 1:rmax
+                        fv = fb[off+r] - α * xp[xo+r]
+                        f1[off+r] = fv
+                        f2[f2o+off+r] = fv
                         mp[xo+r] += fv * di
-                    else
+                    end
+                else
+                    @simd for r = 1:rmax
+                        fv = fb[off+r] - α * xp[xo+r]
+                        f1[off+r] = fv
+                        f2[f2o+off+r] = fv
                         acc += up[xo+r] * fv
                     end
                 end
@@ -839,7 +846,7 @@ function JopStreamingPEF2DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
         vs = Matrix{T}(@view v[:,:,idx...])
         us = Matrix{T}(@view δm[:,:,idx...])
         ys = similar(us)
-        f1 = _pef2d_ln_slice!(Val(false), ys, us, vs, n1, n2, λ12, λ22)
+        f1 = _pef2d_ln_slice!(false, ys, us, vs, n1, n2, λ12, λ22)
         δd[:,:,idx...] .= ys
 
         if kwargs[:pef] !== nothing
@@ -867,7 +874,7 @@ function JopStreamingPEF2DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
         vs = Matrix{T}(@view v[:,:,idx...])
         us = Matrix{T}(@view δd[:,:,idx...])
         ys = similar(us)
-        _pef2d_ln_slice!(Val(true), ys, us, vs, n1, n2, λ12, λ22)
+        _pef2d_ln_slice!(true, ys, us, vs, n1, n2, λ12, λ22)
         δm[:,:,idx...] .= ys
     end
     δm
