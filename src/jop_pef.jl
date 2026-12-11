@@ -450,61 +450,29 @@ end
 export JopStreamingPEF2D
 
 function JopStreamingPEF2D_f!(d::AbstractArray{T}, m::AbstractArray{T}; kwargs...) where {T<:AbstractFloat}
-    nt = size(m, 1)
-    nx = size(m, 2)
     n1 = kwargs[:n1]
     n2 = kwargs[:n2]
     λ12 = kwargs[:λ1]^2
     λ22 = kwargs[:λ2]^2
-    λ = λ12 + λ22
 
     trailing_shape = size(m)[3:end]
     trailing_inds = CartesianIndices(trailing_shape)
-
-    # Initialize filter coefficients to zero (leading coeff is always 1)
-    f1   = zeros(T, n1, n2, Threads.maxthreadid())
-    f2   = zeros(T, n1, n2, nt, Threads.maxthreadid()) # store filter from previous trace
-    fbar = zeros(T, n1, n2, Threads.maxthreadid())     # blended filter (thread-local)
-
-    # holder for padded array with filter length
-    ntpad = 2*n1 + nt
-    nxpad = n2 + nx
-    xpad = zeros(T, ntpad, nxpad, Threads.maxthreadid())
 
     hn = div(n1, 2)  # half-width (active tap offset)
 
     # loop over trailing dims
     @threads for I in trailing_inds
         idx = I.I
-        tid = Threads.threadid()
-        
-        xpad[n1+1:n1+nt, n2+1:end, tid] .= m[:,:,idx...]
 
-        fill!(@view(f2[:, :, :, tid]), zero(T))
+        # the non-linear operator is the linear one (filter estimated from `v`, applied to `u`) with `u = v = m`,
+        # i.e., the filter is estimated from, and applied to, the same data
+        ms = Matrix{T}(@view m[:,:,idx...])
+        ys = similar(ms)
+        f1 = _pef2d_ln_slice!(false, ys, ms, ms, n1, n2, λ12, λ22)
+        d[:,:,idx...] .= ys
 
-        fbv = @view fbar[:, :, tid]
-
-        @inbounds for i2 = 1:nx
-            fill!(@view(f1[:, :, tid]), zero(T))
-            for i1 = 1:nt
-                # Update PEF coefficients from x
-                xv  = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                f1v = @view f1[:, :, tid]
-                f2v = @view f2[:, :, i1, tid]
-                @. fbv = (λ12 * f1v + λ22 * f2v) / λ
-                sv  = @view xv[hn+1:end, end]
-                xTx = dot(xv, xv) - dot(sv, sv)
-                xTf = dot(xv, fbv)
-                f1v .= fbv .- (xpad[n1+i1,n2+i2,tid] + xTf) / (λ + xTx) .* xv
-                f1v[hn+1:end, end] .= 0  # zero out inactive coeffs
-                @view(f2[:,:,i1,tid]) .= f1v  # store current filter for next trace
-                
-                # Apply PEF to m
-                d[i1,i2,idx...] = xpad[n1+i1,n2+i2,tid] + dot(xv, f1v)
-            end
-        end
         if kwargs[:pef] !== nothing
-            @view(kwargs[:pef][end:-1:1,end:-1:1,idx...]) .= @view(f1[:,:,tid])
+            @view(kwargs[:pef][end:-1:1,end:-1:1,idx...]) .= reshape(f1, n1, n2)
             @view(kwargs[:pef][hn+1,1:1,idx...]) .= 1
         end
     end
@@ -524,52 +492,50 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
 
-    # filter at step (i1-1, i2) rolling, and linearized filter perturbations
-    f1   = zeros(T, n1, n2, Threads.maxthreadid())
-    f2   = zeros(T, n1, n2, nt, Threads.maxthreadid())  # previous-trace filter history
-    δf1  = zeros(T, n1, n2, Threads.maxthreadid())
-    δf2  = zeros(T, n1, n2, nt, Threads.maxthreadid())  # previous-trace δf history
-
-    # holders for padded arrays with filter length
     ntpad  = 2*n1 + nt
     nxpad  = n2 + nx
-    xpad   = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-    δxpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-
-    fbar  = zeros(T, n1, n2, Threads.maxthreadid())
-    δfbar = zeros(T, n1, n2, Threads.maxthreadid())
+    hn = div(n1, 2)
 
     # loop over trailing dims
     @threads for I in trailing_inds
         idx = I.I
-        tid = Threads.threadid()
 
-        xpad[n1+1:n1+nt,  n2+1:end, tid] .= mₒ[:,:,idx...]
-        δxpad[n1+1:n1+nt, n2+1:end, tid] .= δm[:,:,idx...]
+        # scratch memory is allocated for each slice rather than for each thread slot (Threads.maxthreadid()), so that the
+        # memory use does not grow with the number of threads, and the code does not depend on Threads.threadid()
+        # filter at step (i1-1, i2) rolling, and linearized filter perturbations
+        f1   = zeros(T, n1, n2)
+        f2   = zeros(T, n1, n2, nt)  # previous-trace filter history
+        δf1  = zeros(T, n1, n2)
+        δf2  = zeros(T, n1, n2, nt)  # previous-trace δf history
+        fbar  = zeros(T, n1, n2)
+        δfbar = zeros(T, n1, n2)
 
-        fill!(@view(f2[:, :, :,  tid]), zero(T))
-        fill!(@view(δf2[:, :, :, tid]), zero(T))
+        # padded arrays with filter length
+        xpad  = zeros(T, ntpad, nxpad)
+        δxpad = zeros(T, ntpad, nxpad)
 
-        fbv  = @view fbar[:, :, tid]
-        δfbv = @view δfbar[:, :, tid]
-        hn = div(n1, 2)
+        xpad[n1+1:n1+nt,  n2+1:end] .= mₒ[:,:,idx...]
+        δxpad[n1+1:n1+nt, n2+1:end] .= δm[:,:,idx...]
+
+        fbv  = @view fbar[:, :]
+        δfbv = @view δfbar[:, :]
 
         @inbounds for i2 = 1:nx
-            fill!(@view(f1[:, :,  tid]), zero(T))
-            fill!(@view(δf1[:, :, tid]), zero(T))
+            fill!(f1,  zero(T))
+            fill!(δf1, zero(T))
             for i1 = 1:nt
-                xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                δmv  = @view δxpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                f1v  = @view f1[:, :, tid]
-                f2v  = @view f2[:, :, i1, tid]
-                δf1v = @view δf1[:, :, tid]
-                δf2v = @view δf2[:, :, i1, tid]
+                xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2]
+                δmv  = @view δxpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2]
+                f1v  = @view f1[:, :]
+                f2v  = @view f2[:, :, i1]
+                δf1v = @view δf1[:, :]
+                δf2v = @view δf2[:, :, i1]
 
                 sv   = @view xv[hn+1:end, end]
                 xTx  = dot(xv, xv) - dot(sv, sv)
                 @. fbv = (λ12 * f1v + λ22 * f2v) / λ
                 xTf  = dot(xv, fbv)
-                ei   = xpad[n1+i1, n2+i2, tid] + xTf
+                ei   = xpad[n1+i1, n2+i2] + xTf
                 ci   = λ + xTx
                 αi   = ei / ci
 
@@ -579,7 +545,7 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
                 # Linearized filter update
                 δsmv = @view δmv[hn+1:end, end]
                 δsxv = @view xv[hn+1:end, end]
-                δei  = δxpad[n1+i1, n2+i2, tid] + dot(xv, δfbv) + dot(δmv, fbv)
+                δei  = δxpad[n1+i1, n2+i2] + dot(xv, δfbv) + dot(δmv, fbv)
                 δci  = 2 * dot(xv, δmv) - 2 * dot(δsmv, δsxv)
                 δαi  = (δei - αi * δci) / ci
                 δf1v .= δfbv .- δαi .* xv .- αi .* δmv
@@ -587,16 +553,25 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
                 f1v  .= fbv .- αi .* xv
                 f1v[hn+1:end, end] .= 0
 
-                @view(f2[:, :, i1, tid])  .= f1v
-                @view(δf2[:, :, i1, tid]) .= δf1v
+                @view(f2[:, :, i1])  .= f1v
+                @view(δf2[:, :, i1]) .= δf1v
 
                 # Apply linearized PEF
-                δd[i1,i2,idx...] = δxpad[n1+i1,n2+i2,tid] + dot(δmv, f1v) + dot(xv, δf1v)
+                δd[i1,i2,idx...] = δxpad[n1+i1,n2+i2] + dot(δmv, f1v) + dot(xv, δf1v)
             end
         end
     end
     δd
 end
+
+"""
+    PEF2D_CKPT_STRIDE
+
+Number of traces per checkpoint block in `JopStreamingPEF2D_df′!` (the adjoint of the linearization of the non-linear 2D PEF).
+`0` (the default) means `round(sqrt(nx))`, which minimizes the memory.  The result does not depend on the stride, only the memory
+use and the amount of recomputation do (a stride of `nx` recomputes the whole filter history once, a stride of `1` stores it all).
+"""
+const PEF2D_CKPT_STRIDE = Ref(0)
 
 function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; kwargs...) where {T<:AbstractFloat}
     mₒ  = kwargs[:mₒ]
@@ -611,120 +586,160 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
 
-    # filter history + RLS scalars (needed for exact adjoint)
-    f1    = zeros(T, n1, n2, nt, nx, Threads.maxthreadid())
-    f2    = zeros(T, n1, n2, nt,     Threads.maxthreadid())  # previous-trace filter (rolling)
-    fbar  = zeros(T, n1, n2, nt, nx, Threads.maxthreadid())
-    fprev = zeros(T, n1, n2,         Threads.maxthreadid())  # rolling fprev for Pass 1
-    α     = zeros(T, nt, nx,         Threads.maxthreadid())
-    c     = zeros(T, nt, nx,         Threads.maxthreadid())
-
-    # holders for padded arrays with filter length
     ntpad = 2*n1 + nt
     nxpad = n2 + nx
-    xpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
-    mpad  = zeros(T, ntpad, nxpad, Threads.maxthreadid())
+    hn = div(n1, 2)
 
-    # adjoint of δf1 chain (propagated backward in i1), and of δf2 (propagated backward in i2)
-    g1   = zeros(T, n1, n2, Threads.maxthreadid())
-    g2   = zeros(T, n1, n2, nt, Threads.maxthreadid())
-    dav  = zeros(T, n1, n2, Threads.maxthreadid())
+    # The exact adjoint needs the filter at every sample, in reverse order. Storing all of them takes n1*n2*nt*nx values per
+    # slice (and the same again for the blended filter). Instead, the traces are split into blocks of K traces and only the filter
+    # history of the last trace of each block is stored (a checkpoint). The reverse sweep then works block by block, starting
+    # from the last one: the filters of the K traces of the block are recomputed from the checkpoint before it, and the blended
+    # filter is recomputed on the fly. The filter of a trace depends only on the previous trace (at the same time sample) and on
+    # the previous samples of the same trace, so this reproduces exactly the same values as storing everything.
+    # Memory is about (nx/K + K) filter histories of one trace, which is smallest for K = sqrt(nx).
+    K  = PEF2D_CKPT_STRIDE[] > 0 ? min(PEF2D_CKPT_STRIDE[], nx) : max(1, round(Int, sqrt(nx)))
+    nb = cld(nx, K)    # number of blocks
 
     fill!(δm, zero(T))
 
     # loop over trailing dims
     @threads for I in trailing_inds
         idx = I.I
-        tid = Threads.threadid()
 
-        xpad[n1+1:n1+nt, n2+1:end, tid] .= mₒ[:,:,idx...]
+        # scratch memory is allocated for each slice rather than for each thread slot (Threads.maxthreadid()), so that the
+        # memory use does not grow with the number of threads, and the code does not depend on Threads.threadid()
+        ck    = zeros(T, n1, n2, nt, nb - 1)  # checkpoints: filter history of the last trace of every block except the last
+        blk   = zeros(T, n1, n2, nt, K + 1)   # filter histories of the block that is being processed, index 1 is the trace before it
+        f2    = zeros(T, n1, n2, nt)          # previous-trace filter history (rolling), Pass 1
+        f1t   = zeros(T, n1, n2)              # current filter (rolling)
+        fbt   = zeros(T, n1, n2)              # blended filter
+        zv    = zeros(T, n1, n2)              # filter before the first sample of a trace
+        α     = zeros(T, nt, nx)              # RLS scalars (needed for exact adjoint)
+        c     = zeros(T, nt, nx)
 
-        fill!(@view(f2[:, :, :,    tid]), zero(T))
-        fill!(@view(g2[:, :, :,    tid]), zero(T))
+        # padded arrays with filter length
+        xpad  = zeros(T, ntpad, nxpad)
+        mpad  = zeros(T, ntpad, nxpad)
 
-        hn = div(n1, 2)
+        # adjoint of δf1 chain (propagated backward in i1), and of δf2 (propagated backward in i2)
+        g1   = zeros(T, n1, n2)
+        g2   = zeros(T, n1, n2, nt)
+        dav  = zeros(T, n1, n2)
 
-        # Pass 1: reconstruct full filter history + α, c from mₒ
+        xpad[n1+1:n1+nt, n2+1:end] .= mₒ[:,:,idx...]
+
+        # Pass 1: forward sweep, compute α, c and the checkpoints from mₒ
         @inbounds for i2 = 1:nx
-            fill!(@view(f1[:, :, :, i2, tid]), zero(T))
-            fpv = @view fprev[:, :, tid]
-            fill!(fpv, zero(T))  # fprev = 0 (cold start)
+            fill!(f1t, zero(T))  # cold start at the beginning of every trace
             for i1 = 1:nt
-                xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                f2v  = @view f2[:, :, i1, tid]
+                xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2]
+                f2v  = @view f2[:, :, i1]
                 sv   = @view xv[hn+1:end, end]
                 xTx  = dot(xv, xv) - dot(sv, sv)
-                @. fbar[:,:,i1,i2,tid] = (λ12 * fpv + λ22 * f2v) / λ
-                fbv  = @view fbar[:, :, i1, i2, tid]
-                xTf  = dot(xv, fbv)
-                ei   = xpad[n1+i1, n2+i2, tid] + xTf
+                @. fbt = (λ12 * f1t + λ22 * f2v) / λ
+                xTf  = dot(xv, fbt)
+                ei   = xpad[n1+i1, n2+i2] + xTf
                 ci   = λ + xTx
                 αi   = ei / ci
-                f1v  = @view f1[:, :, i1, i2, tid]
-                f1v .= fbv .- αi .* xv
-                f1v[hn+1:end, end] .= 0
-                f2[:, :, i1, tid] .= f1v
-                α[i1, i2, tid] = αi
-                c[i1, i2, tid] = ci
-                fpv = f1v  # fprev for next step (view into stored history, no allocation)
+                f1t .= fbt .- αi .* xv
+                f1t[hn+1:end, end] .= 0
+                f2[:, :, i1] .= f1t
+                α[i1, i2] = αi
+                c[i1, i2] = ci
+            end
+            # f2 now holds the filter history of trace i2
+            if i2 % K == 0 && i2 < nx
+                ck[:, :, :, i2 ÷ K] .= f2
             end
         end
 
-        # Pass 2: reverse-time adjoint sweep (backward in both i2 and i1)
-        fill!(@view(mpad[:, :, tid]), zero(T))
-        fill!(@view(g2[:, :, :, tid]), zero(T))
+        # Pass 2: reverse-time adjoint sweep (backward in both i2 and i1), block by block
+        @inbounds for b = nb:-1:1
+            s   = (b - 1) * K          # the block holds the traces s+1:e
+            e   = min(b * K, nx)
+            len = e - s
 
-        @inbounds for i2 = nx:-1:1
-            fill!(@view(g1[:, :, tid]), zero(T))
-            for i1 = nt:-1:1
-                xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid]
-                fbv  = @view fbar[:, :, i1, i2, tid]
-                fi   = @view f1[:, :, i1, i2, tid]
-                g1v  = @view g1[:, :, tid]
-                g2v  = @view g2[:, :, i1, tid]
-                dv   = @view dav[:, :, tid]
-                αi   = α[i1, i2, tid]
-                ci   = c[i1, i2, tid]
-                di   = δd[i1, i2, idx...]
+            # recompute the filter histories of the block from the checkpoint before it
+            if b == 1
+                fill!(@view(blk[:, :, :, 1]), zero(T))
+            else
+                blk[:, :, :, 1] .= @view ck[:, :, :, b - 1]
+            end
+            for j = 1:len
+                i2 = s + j
+                fill!(f1t, zero(T))
+                for i1 = 1:nt
+                    xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2]
+                    prev = @view blk[:, :, i1, j]
+                    @. fbt = (λ12 * f1t + λ22 * prev) / λ
+                    αi   = α[i1, i2]
+                    f1t .= fbt .- αi .* xv
+                    f1t[hn+1:end, end] .= 0
+                    blk[:, :, i1, j+1] .= f1t
+                end
+            end
 
-                # Combine gradients from i1-backward and i2-backward chains
-                g1v .+= g2v
-                g1v[hn+1:end, end] .= 0
+            for i2 = e:-1:s+1
+                j = i2 - s
+                fill!(g1, zero(T))
+                for i1 = nt:-1:1
+                    xv   = @view xpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2]
+                    prev = @view blk[:, :, i1, j]
+                    fi   = @view blk[:, :, i1, j+1]
+                    # blended filter of this sample, recomputed
+                    if i1 == 1
+                        @. fbt = (λ12 * zv + λ22 * prev) / λ
+                    else
+                        fpv = @view blk[:, :, i1-1, j+1]
+                        @. fbt = (λ12 * fpv + λ22 * prev) / λ
+                    end
+                    fbv  = fbt
+                    g1v  = @view g1[:, :]
+                    g2v  = @view g2[:, :, i1]
+                    dv   = @view dav[:, :]
+                    αi   = α[i1, i2]
+                    ci   = c[i1, i2]
+                    di   = δd[i1, i2, idx...]
 
-                # Adjoint of application
-                mpad[n1+i1, n2+i2, tid] += di
-                dv   .= fi .* di
-                g1v .+= xv .* di
-                g1v[hn+1:end, end] .= 0
+                    # Combine gradients from i1-backward and i2-backward chains
+                    g1v .+= g2v
+                    g1v[hn+1:end, end] .= 0
 
-                # Adjoint of δf1 update
-                dα_bar = -dot(xv, g1v)
-                dv    .-= αi .* g1v
+                    # Adjoint of application
+                    mpad[n1+i1, n2+i2] += di
+                    dv   .= fi .* di
+                    g1v .+= xv .* di
+                    g1v[hn+1:end, end] .= 0
 
-                de_bar = dα_bar / ci
-                dc_bar = -αi * dα_bar / ci
+                    # Adjoint of δf1 update
+                    dα_bar = -dot(xv, g1v)
+                    dv    .-= αi .* g1v
 
-                # Adjoint of δe_i
-                mpad[n1+i1, n2+i2, tid] += de_bar
-                g1v .+= de_bar .* xv
-                g1v[hn+1:end, end] .= 0
-                dv  .+= de_bar .* fbv
+                    de_bar = dα_bar / ci
+                    dc_bar = -αi * dα_bar / ci
 
-                # Adjoint of δc_i
-                sv   = @view xv[hn+1:end, end]
-                dsv  = @view dv[hn+1:end, end]
-                dv  .+= 2 .* xv .* dc_bar
-                dsv .-= 2 .* sv .* dc_bar
+                    # Adjoint of δe_i
+                    mpad[n1+i1, n2+i2] += de_bar
+                    g1v .+= de_bar .* xv
+                    g1v[hn+1:end, end] .= 0
+                    dv  .+= de_bar .* fbv
 
-                # Adjoint of δfbar blending: overwrite g2v, scale g1v
-                g2v .= (λ22 / λ) .* g1v
-                g1v .*= (λ12 / λ)
+                    # Adjoint of δc_i
+                    sv   = @view xv[hn+1:end, end]
+                    dsv  = @view dv[hn+1:end, end]
+                    dv  .+= 2 .* xv .* dc_bar
+                    dsv .-= 2 .* sv .* dc_bar
 
-                mpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2, tid] .+= dv
+                    # Adjoint of δfbar blending: overwrite g2v, scale g1v
+                    g2v .= (λ22 / λ) .* g1v
+                    g1v .*= (λ12 / λ)
+
+                    mpad[n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2] .+= dv
+                end
             end
         end
 
-        δm[:, :, idx...] .= mpad[n1+1:n1+nt, n2+1:end, tid]
+        δm[:, :, idx...] .= mpad[n1+1:n1+nt, n2+1:end]
     end
     δm
 end
