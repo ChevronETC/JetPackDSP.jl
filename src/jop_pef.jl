@@ -740,7 +740,7 @@ The kernel is written with flat, contiguous loops (no views, broadcasts or `dot`
 and all scratch memory is allocated per call, so it is safe to call concurrently from multiple tasks.
 `y`, `u`, and `v` must be plain `Matrix`s of the same size.
 """
-function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, n1::Int, n2::Int, λ12::T, λ22::T) where {T<:AbstractFloat,ADJ}
+function _pef2d_ln_slice!(adjoint::Bool, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, n1::Int, n2::Int, λ12::T, λ22::T) where {T<:AbstractFloat}
     nt, nx = size(v)
     hn = div(n1, 2)  # half-width (active tap offset)
     λ  = λ12 + λ22
@@ -751,9 +751,9 @@ function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, 
     ntpad, nxpad = 2*n1 + nt, n2 + nx
     xp = zeros(T, ntpad, nxpad)
     xp[n1+1:n1+nt, n2+1:end] .= v
-    up = zeros(T, ADJ ? 0 : ntpad, ADJ ? 0 : nxpad)  # u padded (forward)
-    ADJ || (up[n1+1:n1+nt, n2+1:end] .= u)
-    mp = zeros(T, ADJ ? ntpad : 0, ADJ ? nxpad : 0)  # result padded (adjoint)
+    up = zeros(T, adjoint ? 0 : ntpad, adjoint ? 0 : nxpad)  # u padded (forward)
+    adjoint || (up[n1+1:n1+nt, n2+1:end] .= u)
+    mp = zeros(T, adjoint ? ntpad : 0, adjoint ? nxpad : 0)  # result padded (adjoint)
 
     f1 = zeros(T, N)       # filter at the previous sample along the trace
     f2 = zeros(T, N, nt)   # filter at the same sample on the previous trace
@@ -787,7 +787,7 @@ function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, 
 
             # update the filter, store it for the next trace, and apply it (or its adjoint)
             acc = zero(T)
-            di  = ADJ ? u[i1, i2] : zero(T)
+            di  = adjoint ? u[i1, i2] : zero(T)
             for c = 1:n2
                 off  = (c - 1) * n1
                 xo   = (i2 + c - 1) * ntpad + r0
@@ -796,7 +796,7 @@ function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, 
                     fv = fb[off+r] - α * xp[xo+r]
                     f1[off+r] = fv
                     f2[f2o+off+r] = fv
-                    if ADJ
+                    if adjoint
                         mp[xo+r] += fv * di
                     else
                         acc += up[xo+r] * fv
@@ -809,14 +809,14 @@ function _pef2d_ln_slice!(::Val{ADJ}, y::Matrix{T}, u::Matrix{T}, v::Matrix{T}, 
                     end
                 end
             end
-            if ADJ
+            if adjoint
                 mp[n1+i1, n2+i2] += di
             else
                 y[i1, i2] = up[n1+i1, n2+i2] + acc
             end
         end
     end
-    ADJ && (y .= @view mp[n1+1:n1+nt, n2+1:end])
+    adjoint && (y .= @view mp[n1+1:n1+nt, n2+1:end])
     f1
 end
 
