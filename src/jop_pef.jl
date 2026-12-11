@@ -824,8 +824,8 @@ function JopStreamingPEF2DLn_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; k
     v   = kwargs[:v]
     n1  = kwargs[:n1]
     n2  = kwargs[:n2]
-    λ12 = T(kwargs[:λ1])^2
-    λ22 = T(kwargs[:λ2])^2
+    λ12 = kwargs[:λ1]^2
+    λ22 = kwargs[:λ2]^2
 
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
@@ -854,8 +854,8 @@ function JopStreamingPEF2DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
     v   = kwargs[:v]
     n1  = kwargs[:n1]
     n2  = kwargs[:n2]
-    λ12 = T(kwargs[:λ1])^2
-    λ22 = T(kwargs[:λ2])^2
+    λ12 = kwargs[:λ1]^2
+    λ22 = kwargs[:λ2]^2
 
     trailing_shape = size(δm)[3:end]
     trailing_inds  = CartesianIndices(trailing_shape)
