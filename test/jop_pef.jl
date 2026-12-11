@@ -122,6 +122,120 @@ end
     @test error < 1e-7
 end
 
+# straightforward (slow, no shared code with the operators) reference implementation of the streaming 2D PEF:
+# the filter is estimated from the 2D slice `v` and applied to the 2D slice `u` (the non-linear operator is the case u = v)
+function pef2d_reference(v::AbstractMatrix{T}, u::AbstractMatrix{T}; n1, n2, λ1, λ2) where {T}
+    nt, nx = size(v)
+    hn = div(n1, 2)
+    λ12, λ22 = T(λ1)^2, T(λ2)^2
+    λ = λ12 + λ22
+    xpad = zeros(T, 2*n1 + nt, n2 + nx); xpad[n1+1:n1+nt, n2+1:end] .= v
+    upad = zeros(T, 2*n1 + nt, n2 + nx); upad[n1+1:n1+nt, n2+1:end] .= u
+    f1 = zeros(T, n1, n2)
+    f2 = zeros(T, n1, n2, nt)    # filter of the previous trace at the same time sample
+    d = similar(u)
+    for i2 = 1:nx
+        fill!(f1, 0)
+        for i1 = 1:nt
+            rows, cols = n1+i1-hn:2*n1+i1-1-hn, i2+1:n2+i2
+            xv = xpad[rows, cols]
+            fbar = (λ12 .* f1 .+ λ22 .* f2[:, :, i1]) ./ λ
+            xTx = sum(abs2, xv) - sum(abs2, xv[hn+1:end, end])      # the inactive coefficients are not part of the estimate
+            xTf = sum(xv .* fbar)
+            f1 = fbar .- (xpad[n1+i1, n2+i2] + xTf) / (λ + xTx) .* xv
+            f1[hn+1:end, end] .= 0
+            f2[:, :, i1] .= f1
+            d[i1, i2] = upad[n1+i1, n2+i2] + sum(upad[rows, cols] .* f1)
+        end
+    end
+    d
+end
+
+function pef2d_reference(v::AbstractArray{T}, u::AbstractArray{T}; kwargs...) where {T}
+    d = similar(u)
+    for I in CartesianIndices(size(v)[3:end])
+        d[:, :, I.I...] .= pef2d_reference(v[:, :, I.I...], u[:, :, I.I...]; kwargs...)
+    end
+    d
+end
+
+@testset "PEF2D - non-linear and linear operators match a reference implementation, n1=$n1, n2=$n2, dims=$dims" for (n1, n2) in ((7,3), (6,4), (1,3), (5,1), (4,2), (1,1)), dims in ((21,6), (21,6,3))
+    Random.seed!(1234)
+    kw = (; n1=n1, n2=n2, λ1=0.3, λ2=0.2)
+    v = rand(dims...)
+    u = rand(dims...)       # data that the filter is NOT estimated from
+
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw...)
+    @test N * v ≈ pef2d_reference(v, v; kw...) rtol=1e-12
+
+    A = JopStreamingPEF2D(v; kw...)
+    @test A * u ≈ pef2d_reference(v, u; kw...) rtol=1e-12
+end
+
+@testset "PEF2D non-linear - scratch memory does not scale with the number of thread slots" begin
+    Random.seed!(1234)
+    nt, nx = 100, 8
+    n1, n2 = 7, 3
+    m = rand(nt, nx); δm = rand(nt, nx); δd = rand(nt, nx)
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, nt, nx), n1=n1, n2=n2, λ1=0.3, λ2=0.2)
+    J = jacobian!(N, copy(m))
+    J' * δd; J * δm; N * m                       # compile
+    # filter history of one slice (f1 and fbar), which is what the adjoint needs, plus a margin for everything else (about 2.2x in total).
+    # With scratch memory per thread slot this would be Threads.maxthreadid() times larger
+    per_slice = 2 * n1 * n2 * nt * nx * sizeof(Float64)
+    @test @allocated(J' * δd) < 4 * per_slice
+    @test @allocated(J * δm) < per_slice
+    @test @allocated(N * m) < per_slice
+end
+
+@testset "PEF2D non-linear - adjoint does not depend on the checkpoint stride, dims=$dims" for dims in ((21, 7), (21, 10), (21, 11, 3))
+    Random.seed!(1234)
+    nx = dims[2]
+    kw = (; n1=7, n2=3, λ1=0.3, λ2=0.2)
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw...)
+    m = rand(dims...); δd = rand(dims...)
+    J = jacobian!(N, copy(m))
+    ref = J' * δd                                    # default stride, round(sqrt(nx))
+    try
+        # strides that give blocks of 1 trace, uneven last blocks, a single block, and more than nx
+        for K in (1, 2, 3, 4, nx - 1, nx, nx + 5)
+            JetPackDSP.PEF2D_CKPT_STRIDE[] = K
+            @test J' * δd == ref
+        end
+    finally
+        JetPackDSP.PEF2D_CKPT_STRIDE[] = 0
+    end
+end
+
+# the linear operator applied to the data its filter is estimated from must reproduce the non-linear operator
+@testset "PEF2D linear - matches non-linear operator, n1=$n1, n2=$n2, dims=$dims" for (n1, n2) in ((7,3), (6,4), (1,3), (5,1), (4,2), (1,1)), dims in ((21,6), (21,6,3))
+    Random.seed!(1234)
+    v = rand(dims...)
+    kw = (; n1=n1, n2=n2, λ1=0.3, λ2=0.2)
+    A = JopStreamingPEF2D(v; kw..., save_pef=true)
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw..., save_pef=true)
+
+    @test norm(A * v - N * v) / norm(N * v) < 1e-12
+    @test state(A).pef ≈ state(N).pef
+
+    m = rand(domain(A))
+    d = rand(range(A))
+    lhs, rhs = dot_product_test(A, m, d)
+    @test isapprox((lhs - rhs)/(lhs + rhs), 0.0, atol=1e-7)
+end
+
+@testset "PEF2D linear - non-contiguous input" begin
+    Random.seed!(1234)
+    vfull = rand(21, 20, 3)
+    v = @view vfull[:, 5:14, :]    # a frame of a larger gather, as used when applying the PEF per frame
+    A = JopStreamingPEF2D(v; n1=7, n2=3, λ1=0.3, λ2=0.2)
+    B = JopStreamingPEF2D(copy(v); n1=7, n2=3, λ1=0.3, λ2=0.2)
+
+    m = rand(domain(A))
+    @test A * m ≈ B * m
+    @test A' * m ≈ B' * m
+end
+
 @testset "PEF2D - dot product" begin
     Random.seed!(1234)
     nt, nx, ny = 21, 11, 3
