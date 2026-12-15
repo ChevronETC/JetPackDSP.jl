@@ -405,6 +405,16 @@ function JopStreamingPEF2D(; dom::JetSpace{T}, n1::Int=7, n2::Int=3, λ1::Real=1
     @assert λ1^2 + λ2^2 > 0 "λ1^2 + λ2^2 must be strictly greater than 0"
     @assert ndims(dom) > 1 "number of dimensions of `dom` must be greater than 1"
     @assert ckpt_stride >= 0 "ckpt_stride must be non-negative"
+
+    # The exact adjoint needs the filter at every sample, in reverse order. Storing all of them takes n1*n2*nt*nx values per
+    # slice (and the same again for the blended filter). Instead, the traces are split into blocks of K traces and only the filter
+    # history of the last trace of each block is stored (a checkpoint). The reverse sweep then works block by block, starting
+    # from the last one: the filters of the K traces of the block are recomputed from the checkpoint before it, and the blended
+    # filter is recomputed on the fly. The filter of a trace depends only on the previous trace (at the same time sample) and on
+    # the previous samples of the same trace, so this reproduces exactly the same values as storing everything.
+    # Memory is about (nx/K + K) filter histories of one trace, which is smallest for K = sqrt(nx).
+    K  = ckpt_stride > 0 ? min(ckpt_stride, size(dom,2)) : max(1, round(Int, sqrt(size(dom,2))))
+
     rng = dom
 
     pef = nothing
@@ -415,7 +425,7 @@ function JopStreamingPEF2D(; dom::JetSpace{T}, n1::Int=7, n2::Int=3, λ1::Real=1
         pef[div(n1,2)+1, 1:1, ntuple(_->Colon(), trailing_dims)...] .= 1
     end
 
-    Jet(; dom, rng, f! = JopStreamingPEF2D_f!, df! = JopStreamingPEF2D_df!, df′! = JopStreamingPEF2D_df′!, s = (; n1=n1, n2=n2, λ1=T(λ1), λ2=T(λ2), pef=pef, ckpt_stride=ckpt_stride))
+    Jet(; dom, rng, f! = JopStreamingPEF2D_f!, df! = JopStreamingPEF2D_df!, df′! = JopStreamingPEF2D_df′!, s = (; n1=n1, n2=n2, λ1=T(λ1), λ2=T(λ2), pef=pef, K=K))
 end
 
 JopNlStreamingPEF2D(;kwargs...) = JopNl(JopStreamingPEF2D(;kwargs...))
@@ -574,7 +584,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     n2  = kwargs[:n2]
     λ12 = kwargs[:λ1]^2
     λ22 = kwargs[:λ2]^2
-    ckpt_stride = get(kwargs, :ckpt_stride, 0)
+    K = kwargs[:K]
     λ   = λ12 + λ22
 
     trailing_shape = size(δm)[3:end]
@@ -584,14 +594,6 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     nxpad = n2 + nx
     hn = div(n1, 2)
 
-    # The exact adjoint needs the filter at every sample, in reverse order. Storing all of them takes n1*n2*nt*nx values per
-    # slice (and the same again for the blended filter). Instead, the traces are split into blocks of K traces and only the filter
-    # history of the last trace of each block is stored (a checkpoint). The reverse sweep then works block by block, starting
-    # from the last one: the filters of the K traces of the block are recomputed from the checkpoint before it, and the blended
-    # filter is recomputed on the fly. The filter of a trace depends only on the previous trace (at the same time sample) and on
-    # the previous samples of the same trace, so this reproduces exactly the same values as storing everything.
-    # Memory is about (nx/K + K) filter histories of one trace, which is smallest for K = sqrt(nx).
-    K  = ckpt_stride > 0 ? min(ckpt_stride, nx) : max(1, round(Int, sqrt(nx)))
     nb = cld(nx, K)    # number of blocks
 
     fill!(δm, zero(T))
