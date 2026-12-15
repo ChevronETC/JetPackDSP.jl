@@ -190,21 +190,48 @@ end
 
 @testset "PEF2D non-linear - adjoint does not depend on the checkpoint stride, dims=$dims" for dims in ((21, 7), (21, 10), (21, 11, 3))
     Random.seed!(1234)
-    nx = dims[2]
     kw = (; n1=7, n2=3, λ1=0.3, λ2=0.2)
-    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw...)
     m = rand(dims...); δd = rand(dims...)
-    J = jacobian!(N, copy(m))
-    ref = J' * δd                                    # default stride, round(sqrt(nx))
-    try
-        # strides that give blocks of 1 trace, uneven last blocks, a single block, and more than nx
-        for K in (1, 2, 3, 4, nx - 1, nx, nx + 5)
-            JetPackDSP.PEF2D_CKPT_STRIDE[] = K
-            @test J' * δd == ref
-        end
-    finally
-        JetPackDSP.PEF2D_CKPT_STRIDE[] = 0
+
+    N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw...)
+    ref = jacobian!(N, copy(m))' * δd                # default stride, round(sqrt(nx))
+
+    # strides that give blocks of 1 trace, uneven last blocks, a single block, and more than nx
+    @testset "stride=$stride" for stride in (1, 2, 3, 4, dims[2] - 1, dims[2], dims[2] + 5)
+        M = JopNlStreamingPEF2D(; dom=JetSpace(Float64, dims), kw..., ckpt_stride=stride)
+        @test jacobian!(M, copy(m))' * δd == ref
     end
+end
+
+# the result does not depend on the stride, so the test above cannot tell whether the stride is used at all. The memory does depend on it:
+# the adjoint keeps about nx/K checkpoints plus K+1 filter histories of one trace, which is smallest for K = sqrt(nx)
+@testset "PEF2D non-linear - checkpoint stride controls the memory of the adjoint" begin
+    Random.seed!(1234)
+    nt, nx = 200, 16
+    n1, n2 = 7, 3
+    m = rand(nt, nx); δd = rand(nt, nx)
+    history = n1 * n2 * nt * sizeof(Float64)         # filter history of one trace
+
+    function adjoint_bytes(stride)
+        N = JopNlStreamingPEF2D(; dom=JetSpace(Float64, nt, nx), n1=n1, n2=n2, λ1=0.3, λ2=0.2, ckpt_stride=stride)
+        J = jacobian!(N, copy(m))
+        J' * δd                                      # compile
+        @allocated J' * δd
+    end
+
+    default = adjoint_bytes(0)                       # K = sqrt(16) = 4, i.e., 3 checkpoints + 5 histories
+    @test adjoint_bytes(4) ≈ default rtol=0.01       # the same K as the default
+    @test adjoint_bytes(1) > default + 5 * history   # 15 checkpoints + 2 histories
+    @test adjoint_bytes(nx) > default + 5 * history  # no checkpoints, but 17 histories
+end
+
+@testset "PEF2D non-linear - invalid checkpoint stride" begin
+    dom = JetSpace(Float64, 21, 7)
+    @test_throws AssertionError JopNlStreamingPEF2D(; dom, ckpt_stride=-1)
+    @test_throws AssertionError JopStreamingPEF2D(; dom, ckpt_stride=-5)
+    @test size(domain(JopNlStreamingPEF2D(; dom, ckpt_stride=0))) == (21, 7)      # 0 is the default and is valid
+    # the linear operator has no checkpointing, so the argument is not accepted
+    @test_throws MethodError JopStreamingPEF2D(rand(21, 7); ckpt_stride=2)
 end
 
 # the linear operator applied to the data its filter is estimated from must reproduce the non-linear operator

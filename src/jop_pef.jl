@@ -371,7 +371,7 @@ function JopStreamingPEF1DLn_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}
 end
 
 """
-    A = JopStreamingPEF2D(; dom, n1=7, n2=3, λ1=1e-1, λ2=1e-1, save_pef = false)
+    A = JopStreamingPEF2D(; dom, n1=7, n2=3, λ1=1e-1, λ2=1e-1, save_pef = false, ckpt_stride = 0)
 
 Apply a 2D streaming prediction error filter (PEF) along the first and second dimensions. \\
 The filter is estimated and applied on the fly.
@@ -381,6 +381,7 @@ Arguments:
 - 'n1,n2 :: Int': number of active samples in the first,second dimensions of the PEF (default: 7,3). The leading sample of the PEF is always 1 (implicitly) and is centered at the first column.
 - 'λ1,λ2 :: Real': regularization parameters for the first and second dimensions of the PEF estimation (default: 1e-1,1e-1)
 - 'save_pef :: Bool': whether to save the PEF coefficients at the end of each stream in the non-linear forward mode (default: false)
+- 'ckpt_stride :: Int': number of traces per checkpoint block in the adjoint of the linearization of the non-linear 2D PEF (default: 0, which uses `round(sqrt(nx))`).
 
 Forward mode returns:
 - 'd :: AbstractArray{T}` containing filtered input with same shape as `dom`
@@ -398,11 +399,12 @@ Effective filter shape for n1 = 4 and n2 = 3:
 |f23|f22| 1 |
 |f13|f12| 0 |
 """
-function JopStreamingPEF2D(; dom::JetSpace{T}, n1::Int=7, n2::Int=3, λ1::Real=1e-1, λ2::Real=1e-1, save_pef::Bool=false) where {T<:AbstractFloat}
+function JopStreamingPEF2D(; dom::JetSpace{T}, n1::Int=7, n2::Int=3, λ1::Real=1e-1, λ2::Real=1e-1, save_pef::Bool=false, ckpt_stride::Int=0) where {T<:AbstractFloat}
     @assert n1 > 0 "n1 must be strictly greater than 0"
     @assert n2 > 0 "n2 must be strictly greater than 0"
     @assert λ1^2 + λ2^2 > 0 "λ1^2 + λ2^2 must be strictly greater than 0"
     @assert ndims(dom) > 1 "number of dimensions of `dom` must be greater than 1"
+    @assert ckpt_stride >= 0 "ckpt_stride must be non-negative"
     rng = dom
 
     pef = nothing
@@ -413,7 +415,7 @@ function JopStreamingPEF2D(; dom::JetSpace{T}, n1::Int=7, n2::Int=3, λ1::Real=1
         pef[div(n1,2)+1, 1:1, ntuple(_->Colon(), trailing_dims)...] .= 1
     end
 
-    Jet(; dom, rng, f! = JopStreamingPEF2D_f!, df! = JopStreamingPEF2D_df!, df′! = JopStreamingPEF2D_df′!, s = (; n1=n1, n2=n2, λ1=T(λ1), λ2=T(λ2), pef=pef))
+    Jet(; dom, rng, f! = JopStreamingPEF2D_f!, df! = JopStreamingPEF2D_df!, df′! = JopStreamingPEF2D_df′!, s = (; n1=n1, n2=n2, λ1=T(λ1), λ2=T(λ2), pef=pef, ckpt_stride=ckpt_stride))
 end
 
 JopNlStreamingPEF2D(;kwargs...) = JopNl(JopStreamingPEF2D(;kwargs...))
@@ -564,15 +566,6 @@ function JopStreamingPEF2D_df!(δd::AbstractArray{T}, δm::AbstractArray{T}; kwa
     δd
 end
 
-"""
-    PEF2D_CKPT_STRIDE
-
-Number of traces per checkpoint block in `JopStreamingPEF2D_df′!` (the adjoint of the linearization of the non-linear 2D PEF).
-`0` (the default) means `round(sqrt(nx))`, which minimizes the memory.  The result does not depend on the stride, only the memory
-use and the amount of recomputation do (a stride of `nx` recomputes the whole filter history once, a stride of `1` stores it all).
-"""
-const PEF2D_CKPT_STRIDE = Ref(0)
-
 function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; kwargs...) where {T<:AbstractFloat}
     mₒ  = kwargs[:mₒ]
     nt  = size(mₒ, 1)
@@ -581,6 +574,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     n2  = kwargs[:n2]
     λ12 = kwargs[:λ1]^2
     λ22 = kwargs[:λ2]^2
+    ckpt_stride = get(kwargs, :ckpt_stride, 0)
     λ   = λ12 + λ22
 
     trailing_shape = size(δm)[3:end]
@@ -597,7 +591,7 @@ function JopStreamingPEF2D_df′!(δm::AbstractArray{T}, δd::AbstractArray{T}; 
     # filter is recomputed on the fly. The filter of a trace depends only on the previous trace (at the same time sample) and on
     # the previous samples of the same trace, so this reproduces exactly the same values as storing everything.
     # Memory is about (nx/K + K) filter histories of one trace, which is smallest for K = sqrt(nx).
-    K  = PEF2D_CKPT_STRIDE[] > 0 ? min(PEF2D_CKPT_STRIDE[], nx) : max(1, round(Int, sqrt(nx)))
+    K  = ckpt_stride > 0 ? min(ckpt_stride, nx) : max(1, round(Int, sqrt(nx)))
     nb = cld(nx, K)    # number of blocks
 
     fill!(δm, zero(T))
